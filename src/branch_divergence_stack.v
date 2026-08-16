@@ -20,7 +20,5 @@ module branch_divergence_stack #(
     output reg stack_full
 );
 
-    // TODO: Implement internal stack memory and pointer logic
-    // TODO: Implement push/pop logic for reconvergence
 
 endmodule
