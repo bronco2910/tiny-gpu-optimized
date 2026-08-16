@@ -17,7 +17,5 @@ module memory_coalescer #(
     output reg [THREADS_PER_WARP-1:0] transaction_mask
 );
 
-    // TODO: Detect contiguous memory access patterns for active threads
-    // TODO: Generate aligned base address and calculate thread offsets
 
 endmodule
