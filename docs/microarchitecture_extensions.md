@@ -1,7 +1,7 @@
 # Microarchitecture Extensions Plan
 
 ## 1. Branch Divergence Handling (SIMT Stack)
-To handle divergent paths within a warp, we will implement a hardware Reconvergence Stack.
+To handle divergent paths within a warp, I've implemented a hardware Reconvergence Stack.
 * **State needed:** Active Mask, Target PC, Fallthrough PC.
 * When a branch evaluates differently for threads in a warp, we push the fallthrough path to the stack and execute the taken path with a reduced active mask.
 * Upon hitting a reconvergence point, we pop from the stack to resume the deferred threads.
