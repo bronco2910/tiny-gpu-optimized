@@ -1,13 +1,17 @@
 .PHONY: test compile
 
 export LIBPYTHON_LOC=$(shell cocotb-config --libpython)
+export PYGPI_PYTHON_BIN=$(shell cocotb-config --python-bin)
+
+build:
+	mkdir -p build
 
 test_%:
 	make compile
 	iverilog -o build/sim.vvp -s gpu -g2012 build/gpu.v
-	MODULE=test.test_$* vvp -M $$(cocotb-config --prefix)/cocotb/libs -m libcocotbvpi_icarus build/sim.vvp
+	PYGPI_PYTHON_BIN="$(PYGPI_PYTHON_BIN)" COCOTB_TEST_MODULES=test.test_$* vvp -M "$$(cocotb-config --lib-dir)" -m libcocotbvpi_icarus build/sim.vvp
 
-compile:
+compile: build
 	make compile_alu
 	sv2v -I src/* -w build/gpu.v
 	echo "" >> build/gpu.v
@@ -16,7 +20,7 @@ compile:
 	cat build/gpu.v >> build/temp.v
 	mv build/temp.v build/gpu.v
 
-compile_%:
+compile_%: build
 	sv2v -w build/$*.v src/$*.sv
 
 # TODO: Get gtkwave visualizaiton
