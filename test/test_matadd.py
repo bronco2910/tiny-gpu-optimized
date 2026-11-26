@@ -26,7 +26,7 @@ async def test_matadd(dut):
     ]
 
     # Data Memory
-    data_memory = Memory(dut=dut, addr_bits=8, data_bits=8, channels=4, name="data")
+    data_memory = Memory(dut=dut, addr_bits=8, data_bits=8, channels=4, name="data", line_bytes=int(dut.WARP_SIZE.value))
     data = [
         0, 1, 2, 3, 4, 5, 6, 7, # Matrix A (1 x 8)
         0, 1, 2, 3, 4, 5, 6, 7  # Matrix B (1 x 8)
@@ -64,3 +64,5 @@ async def test_matadd(dut):
     for i, expected in enumerate(expected_results):
         result = data_memory.memory[i + 16]
         assert result == expected, f"Result mismatch at index {i}: expected {expected}, got {result}"
+    block_warps = (int(dut.THREADS_PER_BLOCK.value) + int(dut.WARP_SIZE.value) - 1) // int(dut.WARP_SIZE.value)
+    assert len(data_memory.write_transactions) == 2 * block_warps, "each active warp should coalesce its lane stores"

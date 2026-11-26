@@ -1,212 +1,177 @@
 `default_nettype none
 `timescale 1ns/1ns
 
-// COMPUTE CORE
-// > Handles processing 1 block at a time
-// > The core also has it's own scheduler to manage control flow
-// > Each core contains 1 fetcher & decoder, and register files, ALUs, LSUs, PC for each thread
+// A core owns a block's lane state and divides it into independently scheduled
+// warp contexts. Each context keeps the original fetch/decode/execute pipeline.
 module core #(
     parameter DATA_MEM_ADDR_BITS = 8,
     parameter DATA_MEM_DATA_BITS = 8,
     parameter PROGRAM_MEM_ADDR_BITS = 8,
     parameter PROGRAM_MEM_DATA_BITS = 16,
-    parameter THREADS_PER_BLOCK = 4
+    parameter THREADS_PER_BLOCK = 4,
+    parameter WARP_SIZE = 2,
+    parameter NUM_WARPS = (THREADS_PER_BLOCK + WARP_SIZE - 1) / WARP_SIZE,
+    parameter WARP_INDEX_WIDTH = (NUM_WARPS > 1) ? $clog2(NUM_WARPS) : 1
 ) (
     input wire clk,
     input wire reset,
-
-    // Kernel Execution
     input wire start,
     output wire done,
-
-    // Block Metadata
     input wire [7:0] block_id,
     input wire [$clog2(THREADS_PER_BLOCK):0] thread_count,
 
-    // Program Memory
     output reg program_mem_read_valid,
     output reg [PROGRAM_MEM_ADDR_BITS-1:0] program_mem_read_address,
-    input reg program_mem_read_ready,
-    input reg [PROGRAM_MEM_DATA_BITS-1:0] program_mem_read_data,
+    input wire program_mem_read_ready,
+    input wire [PROGRAM_MEM_DATA_BITS-1:0] program_mem_read_data,
 
-    // Data Memory
-    output reg [THREADS_PER_BLOCK-1:0] data_mem_read_valid,
-    output reg [DATA_MEM_ADDR_BITS-1:0] data_mem_read_address [THREADS_PER_BLOCK-1:0],
-    input reg [THREADS_PER_BLOCK-1:0] data_mem_read_ready,
-    input reg [DATA_MEM_DATA_BITS-1:0] data_mem_read_data [THREADS_PER_BLOCK-1:0],
-    output reg [THREADS_PER_BLOCK-1:0] data_mem_write_valid,
-    output reg [DATA_MEM_ADDR_BITS-1:0] data_mem_write_address [THREADS_PER_BLOCK-1:0],
-    output reg [DATA_MEM_DATA_BITS-1:0] data_mem_write_data [THREADS_PER_BLOCK-1:0],
-    input reg [THREADS_PER_BLOCK-1:0] data_mem_write_ready
+    output wire [THREADS_PER_BLOCK-1:0] data_mem_read_valid,
+    output wire [THREADS_PER_BLOCK-1:0] data_mem_lane_active,
+    output wire [DATA_MEM_ADDR_BITS-1:0] data_mem_read_address [THREADS_PER_BLOCK-1:0],
+    input wire [THREADS_PER_BLOCK-1:0] data_mem_read_ready,
+    input wire [DATA_MEM_DATA_BITS-1:0] data_mem_read_data [THREADS_PER_BLOCK-1:0],
+    output wire [THREADS_PER_BLOCK-1:0] data_mem_write_valid,
+    output wire [DATA_MEM_ADDR_BITS-1:0] data_mem_write_address [THREADS_PER_BLOCK-1:0],
+    output wire [DATA_MEM_DATA_BITS-1:0] data_mem_write_data [THREADS_PER_BLOCK-1:0],
+    input wire [THREADS_PER_BLOCK-1:0] data_mem_write_ready
 );
-    // State
-    reg [2:0] core_state;
-    reg [2:0] fetcher_state;
-    reg [15:0] instruction;
+    wire [NUM_WARPS-1:0] warp_active;
+    wire [NUM_WARPS-1:0] warp_ready;
+    wire [NUM_WARPS-1:0] issue_enable;
+    wire [NUM_WARPS-1:0] warp_done;
 
-    // Intermediate Signals
-    reg [7:0] current_pc;
-    wire [7:0] next_pc[THREADS_PER_BLOCK-1:0];
-    reg [7:0] rs[THREADS_PER_BLOCK-1:0];
-    reg [7:0] rt[THREADS_PER_BLOCK-1:0];
-    reg [1:0] lsu_state[THREADS_PER_BLOCK-1:0];
-    reg [7:0] lsu_out[THREADS_PER_BLOCK-1:0];
-    wire [7:0] alu_out[THREADS_PER_BLOCK-1:0];
-    
-    // Decoded Instruction Signals
-    reg [3:0] decoded_rd_address;
-    reg [3:0] decoded_rs_address;
-    reg [3:0] decoded_rt_address;
-    reg [2:0] decoded_nzp;
-    reg [7:0] decoded_immediate;
+    wire [NUM_WARPS-1:0] fetch_valid;
+    wire [PROGRAM_MEM_ADDR_BITS-1:0] fetch_address [NUM_WARPS-1:0];
+    wire [NUM_WARPS-1:0] fetch_ready;
+    wire [WARP_SIZE-1:0] lane_active [NUM_WARPS-1:0];
 
-    // Decoded Control Signals
-    reg decoded_reg_write_enable;           // Enable writing to a register
-    reg decoded_mem_read_enable;            // Enable reading from memory
-    reg decoded_mem_write_enable;           // Enable writing to memory
-    reg decoded_nzp_write_enable;           // Enable writing to NZP register
-    reg [1:0] decoded_reg_input_mux;        // Select input to register
-    reg [1:0] decoded_alu_arithmetic_mux;   // Select arithmetic operation
-    reg decoded_alu_output_mux;             // Select operation in ALU
-    reg decoded_pc_mux;                     // Select source of next PC
-    reg decoded_ret;
+    wire [WARP_SIZE-1:0] lane_read_valid [NUM_WARPS-1:0];
+    wire [DATA_MEM_ADDR_BITS-1:0] lane_read_address [NUM_WARPS-1:0][WARP_SIZE-1:0];
+    wire [WARP_SIZE-1:0] lane_read_ready [NUM_WARPS-1:0];
+    wire [DATA_MEM_DATA_BITS-1:0] lane_read_data [NUM_WARPS-1:0][WARP_SIZE-1:0];
+    wire [WARP_SIZE-1:0] lane_write_valid [NUM_WARPS-1:0];
+    wire [DATA_MEM_ADDR_BITS-1:0] lane_write_address [NUM_WARPS-1:0][WARP_SIZE-1:0];
+    wire [DATA_MEM_DATA_BITS-1:0] lane_write_data [NUM_WARPS-1:0][WARP_SIZE-1:0];
+    wire [WARP_SIZE-1:0] lane_write_ready [NUM_WARPS-1:0];
 
-    // Fetcher
-    fetcher #(
-        .PROGRAM_MEM_ADDR_BITS(PROGRAM_MEM_ADDR_BITS),
-        .PROGRAM_MEM_DATA_BITS(PROGRAM_MEM_DATA_BITS)
-    ) fetcher_instance (
+    warp_scheduler #(.NUM_WARPS(NUM_WARPS)) warp_scheduler_instance (
         .clk(clk),
         .reset(reset),
-        .core_state(core_state),
-        .current_pc(current_pc),
-        .mem_read_valid(program_mem_read_valid),
-        .mem_read_address(program_mem_read_address),
-        .mem_read_ready(program_mem_read_ready),
-        .mem_read_data(program_mem_read_data),
-        .fetcher_state(fetcher_state),
-        .instruction(instruction) 
+        .warp_active(warp_active),
+        .warp_ready(warp_ready),
+        .issue_enable(issue_enable),
+        .selected_warp()
     );
 
-    // Decoder
-    decoder decoder_instance (
-        .clk(clk),
-        .reset(reset),
-        .core_state(core_state),
-        .instruction(instruction),
-        .decoded_rd_address(decoded_rd_address),
-        .decoded_rs_address(decoded_rs_address),
-        .decoded_rt_address(decoded_rt_address),
-        .decoded_nzp(decoded_nzp),
-        .decoded_immediate(decoded_immediate),
-        .decoded_reg_write_enable(decoded_reg_write_enable),
-        .decoded_mem_read_enable(decoded_mem_read_enable),
-        .decoded_mem_write_enable(decoded_mem_write_enable),
-        .decoded_nzp_write_enable(decoded_nzp_write_enable),
-        .decoded_reg_input_mux(decoded_reg_input_mux),
-        .decoded_alu_arithmetic_mux(decoded_alu_arithmetic_mux),
-        .decoded_alu_output_mux(decoded_alu_output_mux),
-        .decoded_pc_mux(decoded_pc_mux),
-        .decoded_ret(decoded_ret)
-    );
-
-    // Scheduler
-    scheduler #(
-        .THREADS_PER_BLOCK(THREADS_PER_BLOCK),
-    ) scheduler_instance (
-        .clk(clk),
-        .reset(reset),
-        .start(start),
-        .fetcher_state(fetcher_state),
-        .core_state(core_state),
-        .decoded_mem_read_enable(decoded_mem_read_enable),
-        .decoded_mem_write_enable(decoded_mem_write_enable),
-        .decoded_ret(decoded_ret),
-        .lsu_state(lsu_state),
-        .current_pc(current_pc),
-        .next_pc(next_pc),
-        .done(done)
-    );
-
-    // Dedicated ALU, LSU, registers, & PC unit for each thread this core has capacity for
-    genvar i;
+    genvar w;
     generate
-        for (i = 0; i < THREADS_PER_BLOCK; i = i + 1) begin : threads
-            // ALU
-            alu alu_instance (
-                .clk(clk),
-                .reset(reset),
-                .enable(i < thread_count),
-                .core_state(core_state),
-                .decoded_alu_arithmetic_mux(decoded_alu_arithmetic_mux),
-                .decoded_alu_output_mux(decoded_alu_output_mux),
-                .rs(rs[i]),
-                .rt(rt[i]),
-                .alu_out(alu_out[i])
-            );
+        for (w = 0; w < NUM_WARPS; w = w + 1) begin : warps
+            localparam LANE_BASE = w * WARP_SIZE;
+            assign warp_active[w] = (thread_count > LANE_BASE);
 
-            // LSU
-            lsu lsu_instance (
-                .clk(clk),
-                .reset(reset),
-                .enable(i < thread_count),
-                .core_state(core_state),
-                .decoded_mem_read_enable(decoded_mem_read_enable),
-                .decoded_mem_write_enable(decoded_mem_write_enable),
-                .mem_read_valid(data_mem_read_valid[i]),
-                .mem_read_address(data_mem_read_address[i]),
-                .mem_read_ready(data_mem_read_ready[i]),
-                .mem_read_data(data_mem_read_data[i]),
-                .mem_write_valid(data_mem_write_valid[i]),
-                .mem_write_address(data_mem_write_address[i]),
-                .mem_write_data(data_mem_write_data[i]),
-                .mem_write_ready(data_mem_write_ready[i]),
-                .rs(rs[i]),
-                .rt(rt[i]),
-                .lsu_state(lsu_state[i]),
-                .lsu_out(lsu_out[i])
-            );
-
-            // Register File
-            registers #(
-                .THREADS_PER_BLOCK(THREADS_PER_BLOCK),
-                .THREAD_ID(i),
-                .DATA_BITS(DATA_MEM_DATA_BITS),
-            ) register_instance (
-                .clk(clk),
-                .reset(reset),
-                .enable(i < thread_count),
-                .block_id(block_id),
-                .core_state(core_state),
-                .decoded_reg_write_enable(decoded_reg_write_enable),
-                .decoded_reg_input_mux(decoded_reg_input_mux),
-                .decoded_rd_address(decoded_rd_address),
-                .decoded_rs_address(decoded_rs_address),
-                .decoded_rt_address(decoded_rt_address),
-                .decoded_immediate(decoded_immediate),
-                .alu_out(alu_out[i]),
-                .lsu_out(lsu_out[i]),
-                .rs(rs[i]),
-                .rt(rt[i])
-            );
-
-            // Program Counter
-            pc #(
+            warp_context #(
+                .DATA_MEM_ADDR_BITS(DATA_MEM_ADDR_BITS),
                 .DATA_MEM_DATA_BITS(DATA_MEM_DATA_BITS),
-                .PROGRAM_MEM_ADDR_BITS(PROGRAM_MEM_ADDR_BITS)
-            ) pc_instance (
+                .PROGRAM_MEM_ADDR_BITS(PROGRAM_MEM_ADDR_BITS),
+                .PROGRAM_MEM_DATA_BITS(PROGRAM_MEM_DATA_BITS),
+                .BLOCK_THREADS(THREADS_PER_BLOCK),
+                .WARP_SIZE(WARP_SIZE),
+                .THREAD_ID_BASE(LANE_BASE)
+            ) context_instance (
                 .clk(clk),
                 .reset(reset),
-                .enable(i < thread_count),
-                .core_state(core_state),
-                .decoded_nzp(decoded_nzp),
-                .decoded_immediate(decoded_immediate),
-                .decoded_nzp_write_enable(decoded_nzp_write_enable),
-                .decoded_pc_mux(decoded_pc_mux),
-                .alu_out(alu_out[i]),
-                .current_pc(current_pc),
-                .next_pc(next_pc[i])
+                .start(start && warp_active[w]),
+                .done(warp_done[w]),
+                .block_id(block_id),
+                .thread_count(thread_count),
+                .issue_enable(issue_enable[w]),
+                .warp_ready(warp_ready[w]),
+                .data_mem_lane_active(lane_active[w]),
+                .program_mem_read_valid(fetch_valid[w]),
+                .program_mem_read_address(fetch_address[w]),
+                .program_mem_read_ready(fetch_ready[w]),
+                .program_mem_read_data(program_mem_read_data),
+                .data_mem_read_valid(lane_read_valid[w]),
+                .data_mem_read_address(lane_read_address[w]),
+                .data_mem_read_ready(lane_read_ready[w]),
+                .data_mem_read_data(lane_read_data[w]),
+                .data_mem_write_valid(lane_write_valid[w]),
+                .data_mem_write_address(lane_write_address[w]),
+                .data_mem_write_data(lane_write_data[w]),
+                .data_mem_write_ready(lane_write_ready[w])
             );
+
+            genvar lane;
+            for (lane = 0; lane < WARP_SIZE; lane = lane + 1) begin : lanes
+                if (LANE_BASE + lane < THREADS_PER_BLOCK) begin : mapped_lane
+                    assign data_mem_read_valid[LANE_BASE + lane] = lane_read_valid[w][lane];
+                    assign data_mem_lane_active[LANE_BASE + lane] = lane_active[w][lane];
+                    assign data_mem_read_address[LANE_BASE + lane] = lane_read_address[w][lane];
+                    assign lane_read_ready[w][lane] = data_mem_read_ready[LANE_BASE + lane];
+                    assign lane_read_data[w][lane] = data_mem_read_data[LANE_BASE + lane];
+                    assign data_mem_write_valid[LANE_BASE + lane] = lane_write_valid[w][lane];
+                    assign data_mem_write_address[LANE_BASE + lane] = lane_write_address[w][lane];
+                    assign data_mem_write_data[LANE_BASE + lane] = lane_write_data[w][lane];
+                    assign lane_write_ready[w][lane] = data_mem_write_ready[LANE_BASE + lane];
+                end else begin : unused_lane
+                    assign lane_read_ready[w][lane] = 1'b0;
+                    assign lane_read_data[w][lane] = {DATA_MEM_DATA_BITS{1'b0}};
+                    assign lane_write_ready[w][lane] = 1'b0;
+                end
+            end
         end
     endgenerate
+
+    // A core retains the existing single program-memory port. The arbiter holds
+    // a selected warp's request until its response, then rotates its priority.
+    reg fetch_busy;
+    reg fetch_drop;
+    reg [WARP_INDEX_WIDTH-1:0] fetch_owner;
+    reg [WARP_INDEX_WIDTH-1:0] fetch_last_owner;
+    reg [WARP_INDEX_WIDTH-1:0] fetch_candidate;
+    reg fetch_found;
+    integer offset;
+    integer candidate;
+    always @* begin
+        fetch_candidate = fetch_last_owner;
+        fetch_found = 1'b0;
+        for (offset = 1; offset <= NUM_WARPS; offset = offset + 1) begin
+            candidate = (fetch_last_owner + offset) % NUM_WARPS;
+            if (!fetch_found && fetch_valid[candidate]) begin
+                fetch_candidate = candidate[WARP_INDEX_WIDTH-1:0];
+                fetch_found = 1'b1;
+            end
+        end
+        program_mem_read_valid = fetch_drop ? 1'b0 : (fetch_busy ? fetch_valid[fetch_owner] : fetch_found);
+        program_mem_read_address = fetch_busy ? fetch_address[fetch_owner] : fetch_address[fetch_candidate];
+    end
+
+    genvar fw;
+    generate
+        for (fw = 0; fw < NUM_WARPS; fw = fw + 1) begin : fetch_responses
+            assign fetch_ready[fw] = fetch_busy && (fetch_owner == fw) && program_mem_read_ready;
+        end
+    endgenerate
+
+    always @(posedge clk) begin
+        if (reset) begin
+            fetch_busy <= 1'b0;
+            fetch_drop <= 1'b0;
+            fetch_owner <= {WARP_INDEX_WIDTH{1'b0}};
+            fetch_last_owner <= {WARP_INDEX_WIDTH{1'b0}};
+        end else begin
+            if (fetch_busy && program_mem_read_ready) begin
+                fetch_busy <= 1'b0;
+                fetch_drop <= 1'b1;
+                fetch_last_owner <= fetch_owner;
+            end else if (fetch_drop) begin
+                fetch_drop <= 1'b0;
+            end else if (!fetch_busy && fetch_found) begin
+                fetch_busy <= 1'b1;
+                fetch_owner <= fetch_candidate;
+            end
+        end
+    end
+
+    assign done = (|warp_active) && (&(warp_done | ~warp_active));
 endmodule

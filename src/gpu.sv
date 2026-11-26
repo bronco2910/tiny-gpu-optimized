@@ -15,7 +15,8 @@ module gpu #(
     parameter PROGRAM_MEM_DATA_BITS = 16,    // Number of bits in program memory value (16 bit instruction)
     parameter PROGRAM_MEM_NUM_CHANNELS = 1,  // Number of concurrent channels for sending requests to program memory
     parameter NUM_CORES = 2,                 // Number of cores to include in this GPU
-    parameter THREADS_PER_BLOCK = 4          // Number of threads to handle per block (determines the compute resources of each core)
+    parameter THREADS_PER_BLOCK = 4,         // Number of threads in one dispatched block
+    parameter WARP_SIZE = 2
 ) (
     input wire clk,
     input wire reset,
@@ -38,10 +39,11 @@ module gpu #(
     output wire [DATA_MEM_NUM_CHANNELS-1:0] data_mem_read_valid,
     output wire [DATA_MEM_ADDR_BITS-1:0] data_mem_read_address [DATA_MEM_NUM_CHANNELS-1:0],
     input wire [DATA_MEM_NUM_CHANNELS-1:0] data_mem_read_ready,
-    input wire [DATA_MEM_DATA_BITS-1:0] data_mem_read_data [DATA_MEM_NUM_CHANNELS-1:0],
+    input wire [DATA_MEM_DATA_BITS*WARP_SIZE-1:0] data_mem_read_data [DATA_MEM_NUM_CHANNELS-1:0],
     output wire [DATA_MEM_NUM_CHANNELS-1:0] data_mem_write_valid,
     output wire [DATA_MEM_ADDR_BITS-1:0] data_mem_write_address [DATA_MEM_NUM_CHANNELS-1:0],
-    output wire [DATA_MEM_DATA_BITS-1:0] data_mem_write_data [DATA_MEM_NUM_CHANNELS-1:0],
+    output wire [DATA_MEM_DATA_BITS*WARP_SIZE-1:0] data_mem_write_data [DATA_MEM_NUM_CHANNELS-1:0],
+    output wire [DATA_MEM_NUM_CHANNELS*WARP_SIZE-1:0] data_mem_write_mask,
     input wire [DATA_MEM_NUM_CHANNELS-1:0] data_mem_write_ready
 );
     // Control
@@ -56,7 +58,12 @@ module gpu #(
 
     // LSU <> Data Memory Controller Channels
     localparam NUM_LSUS = NUM_CORES * THREADS_PER_BLOCK;
+    localparam WARPS_PER_CORE = (THREADS_PER_BLOCK + WARP_SIZE - 1) / WARP_SIZE;
+    localparam NUM_WARPS = NUM_CORES * WARPS_PER_CORE;
+    localparam WARP_ID_WIDTH = (NUM_WARPS > 1) ? $clog2(NUM_WARPS) : 1;
     reg [NUM_LSUS-1:0] lsu_read_valid;
+    reg [NUM_LSUS-1:0] lsu_active;
+    wire [WARP_ID_WIDTH-1:0] lsu_group_id [NUM_LSUS-1:0];
     reg [DATA_MEM_ADDR_BITS-1:0] lsu_read_address [NUM_LSUS-1:0];
     reg [NUM_LSUS-1:0] lsu_read_ready;
     reg [DATA_MEM_DATA_BITS-1:0] lsu_read_data [NUM_LSUS-1:0];
@@ -83,16 +90,21 @@ module gpu #(
     );
 
     // Data Memory Controller
-    controller #(
+    coalescing_controller #(
         .ADDR_BITS(DATA_MEM_ADDR_BITS),
         .DATA_BITS(DATA_MEM_DATA_BITS),
         .NUM_CONSUMERS(NUM_LSUS),
+        .WARP_SIZE(WARP_SIZE),
+        .NUM_GROUPS(NUM_WARPS),
+        .GROUP_ID_WIDTH(WARP_ID_WIDTH),
         .NUM_CHANNELS(DATA_MEM_NUM_CHANNELS)
     ) data_memory_controller (
         .clk(clk),
         .reset(reset),
 
         .consumer_read_valid(lsu_read_valid),
+        .consumer_active(lsu_active),
+        .consumer_group_id(lsu_group_id),
         .consumer_read_address(lsu_read_address),
         .consumer_read_ready(lsu_read_ready),
         .consumer_read_data(lsu_read_data),
@@ -108,6 +120,7 @@ module gpu #(
         .mem_write_valid(data_mem_write_valid),
         .mem_write_address(data_mem_write_address),
         .mem_write_data(data_mem_write_data),
+        .mem_write_mask(data_mem_write_mask),
         .mem_write_ready(data_mem_write_ready)
     );
 
@@ -157,6 +170,7 @@ module gpu #(
             // EDA: We create separate signals here to pass to cores because of a requirement
             // by the OpenLane EDA flow (uses Verilog 2005) that prevents slicing the top-level signals
             reg [THREADS_PER_BLOCK-1:0] core_lsu_read_valid;
+            reg [THREADS_PER_BLOCK-1:0] core_lsu_active;
             reg [DATA_MEM_ADDR_BITS-1:0] core_lsu_read_address [THREADS_PER_BLOCK-1:0];
             reg [THREADS_PER_BLOCK-1:0] core_lsu_read_ready;
             reg [DATA_MEM_DATA_BITS-1:0] core_lsu_read_data [THREADS_PER_BLOCK-1:0];
@@ -169,8 +183,10 @@ module gpu #(
             genvar j;
             for (j = 0; j < THREADS_PER_BLOCK; j = j + 1) begin
                 localparam lsu_index = i * THREADS_PER_BLOCK + j;
+                assign lsu_group_id[lsu_index] = i * WARPS_PER_CORE + (j / WARP_SIZE);
                 always @(posedge clk) begin 
                     lsu_read_valid[lsu_index] <= core_lsu_read_valid[j];
+                    lsu_active[lsu_index] <= core_lsu_active[j];
                     lsu_read_address[lsu_index] <= core_lsu_read_address[j];
 
                     lsu_write_valid[lsu_index] <= core_lsu_write_valid[j];
@@ -190,6 +206,7 @@ module gpu #(
                 .PROGRAM_MEM_ADDR_BITS(PROGRAM_MEM_ADDR_BITS),
                 .PROGRAM_MEM_DATA_BITS(PROGRAM_MEM_DATA_BITS),
                 .THREADS_PER_BLOCK(THREADS_PER_BLOCK),
+                .WARP_SIZE(WARP_SIZE),
             ) core_instance (
                 .clk(clk),
                 .reset(core_reset[i]),
@@ -204,6 +221,7 @@ module gpu #(
                 .program_mem_read_data(fetcher_read_data[i]),
 
                 .data_mem_read_valid(core_lsu_read_valid),
+                .data_mem_lane_active(core_lsu_active),
                 .data_mem_read_address(core_lsu_read_address),
                 .data_mem_read_ready(core_lsu_read_ready),
                 .data_mem_read_data(core_lsu_read_data),

@@ -29,9 +29,11 @@ module pc #(
 
     // Current & Next PCs
     input reg [PROGRAM_MEM_ADDR_BITS-1:0] current_pc,
-    output reg [PROGRAM_MEM_ADDR_BITS-1:0] next_pc
+    output reg [PROGRAM_MEM_ADDR_BITS-1:0] next_pc,
+    output wire branch_taken
 );
     reg [2:0] nzp;
+    assign branch_taken = decoded_pc_mux && ((nzp & decoded_nzp) != 3'b0);
 
     always @(posedge clk) begin
         if (reset) begin
