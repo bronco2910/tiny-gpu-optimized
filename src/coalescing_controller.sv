@@ -27,6 +27,8 @@ module coalescing_controller #(
     input wire [DATA_BITS-1:0] consumer_write_data [NUM_CONSUMERS-1:0],
     output reg [NUM_CONSUMERS-1:0] consumer_write_ready,
 
+    // Read response-on-ready protocol: when mem_read_ready[channel] is high,
+    // mem_read_data[channel] contains the valid response in that same cycle.
     output reg [NUM_CHANNELS-1:0] mem_read_valid,
     output reg [ADDR_BITS-1:0] mem_read_address [NUM_CHANNELS-1:0],
     input wire [NUM_CHANNELS-1:0] mem_read_ready,

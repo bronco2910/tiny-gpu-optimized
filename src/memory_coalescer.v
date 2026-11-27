@@ -17,10 +17,28 @@ module memory_coalescer #(
     output reg [SEGMENT_BYTES*DATA_WIDTH-1:0] transaction_write_data,
     output reg [SEGMENT_BYTES-1:0] transaction_write_mask
 );
+    localparam integer SEGMENT_WIDTH = $clog2(SEGMENT_BYTES) + 1;
+    localparam integer ADDRESS_ARITH_WIDTH = (ADDR_WIDTH > OFFSET_WIDTH) ?
+        ((ADDR_WIDTH > SEGMENT_WIDTH) ? ADDR_WIDTH : SEGMENT_WIDTH) :
+        ((OFFSET_WIDTH > SEGMENT_WIDTH) ? OFFSET_WIDTH : SEGMENT_WIDTH);
+    localparam [ADDRESS_ARITH_WIDTH-1:0] SEGMENT_BYTES_VALUE = SEGMENT_BYTES;
+
     integer i;
-    integer byte_offset;
-    integer aligned_address;
+    wire [ADDRESS_ARITH_WIDTH-1:0] extended_addresses [THREADS_PER_WARP-1:0];
+    wire [ADDRESS_ARITH_WIDTH-1:0] aligned_addresses [THREADS_PER_WARP-1:0];
+    wire [ADDRESS_ARITH_WIDTH-1:0] byte_offsets [THREADS_PER_WARP-1:0];
     reg selected;
+
+    genvar address_index;
+    generate
+        for (address_index = 0; address_index < THREADS_PER_WARP; address_index = address_index + 1) begin : address_math
+            // Subtracting the unsigned remainder avoids widening the address
+            // into a signed, fixed-width integer during segment alignment.
+            assign extended_addresses[address_index] = thread_addresses[address_index];
+            assign byte_offsets[address_index] = extended_addresses[address_index] % SEGMENT_BYTES_VALUE;
+            assign aligned_addresses[address_index] = extended_addresses[address_index] - byte_offsets[address_index];
+        end
+    endgenerate
 
     always @* begin
         transaction_valid = 1'b0;
@@ -32,8 +50,7 @@ module memory_coalescer #(
 
         for (i = 0; i < THREADS_PER_WARP; i = i + 1) begin
             if (!selected && pending_mask[i]) begin
-                aligned_address = (thread_addresses[i] / SEGMENT_BYTES) * SEGMENT_BYTES;
-                transaction_base_address = aligned_address[ADDR_WIDTH-1:0];
+                transaction_base_address = aligned_addresses[i];
                 selected = 1'b1;
             end
         end
@@ -41,12 +58,10 @@ module memory_coalescer #(
 
         if (selected) begin
             for (i = 0; i < THREADS_PER_WARP; i = i + 1) begin
-                aligned_address = (thread_addresses[i] / SEGMENT_BYTES) * SEGMENT_BYTES;
-                if (pending_mask[i] && aligned_address == transaction_base_address) begin
+                if (pending_mask[i] && aligned_addresses[i] == transaction_base_address) begin
                     transaction_mask[i] = 1'b1;
-                    byte_offset = thread_addresses[i] % SEGMENT_BYTES;
-                    transaction_write_data[byte_offset*DATA_WIDTH +: DATA_WIDTH] = thread_write_data[i];
-                    transaction_write_mask[byte_offset] = 1'b1;
+                    transaction_write_data[byte_offsets[i]*DATA_WIDTH +: DATA_WIDTH] = thread_write_data[i];
+                    transaction_write_mask[byte_offsets[i]] = 1'b1;
                 end
             end
         end

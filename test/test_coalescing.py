@@ -68,4 +68,5 @@ async def test_coalescing_access_patterns(dut):
     await run_access_case(dut, base=64, stride=1, initialize=True)
     await run_access_case(dut, base=64, stride=2)
     await run_access_case(dut, base=63, stride=1)
+    await run_access_case(dut, base=64, stride=0)
     await run_access_case(dut, base=64, stride=1, latency=3)

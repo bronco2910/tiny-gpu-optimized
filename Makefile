@@ -1,4 +1,4 @@
-.PHONY: test compile test_warp_scheduler test_divergence_stack
+.PHONY: test compile test_warp_scheduler test_divergence_stack test_coalescing test_coalescing_cocotb test_coalescing_controller test_coalescing_controller_all
 
 export LIBPYTHON_LOC=$(shell cocotb-config --libpython)
 export PYGPI_PYTHON_BIN=$(shell cocotb-config --python-bin)
@@ -21,6 +21,23 @@ test_%:
 	make compile
 	iverilog -o build/sim.vvp -s gpu -g2012 -Pgpu.WARP_SIZE=$(WARP_SIZE) build/gpu.v
 	PYGPI_PYTHON_BIN="$(PYGPI_PYTHON_BIN)" COCOTB_TEST_MODULES=test.test_$* vvp -M "$$(cocotb-config --lib-dir)" -m libcocotbvpi_icarus build/sim.vvp
+
+test_coalescing:
+	$(MAKE) test_coalescing_cocotb WARP_SIZE=$(WARP_SIZE)
+	$(MAKE) test_coalescing_controller
+
+test_coalescing_cocotb: compile
+	iverilog -o build/sim.vvp -s gpu -g2012 -Pgpu.WARP_SIZE=$(WARP_SIZE) build/gpu.v
+	PYGPI_PYTHON_BIN="$(PYGPI_PYTHON_BIN)" COCOTB_TEST_MODULES=test.test_coalescing vvp -M "$$(cocotb-config --lib-dir)" -m libcocotbvpi_icarus build/sim.vvp
+
+test_coalescing_controller: build
+	iverilog -g2012 -s tb_coalescing_controller -Ptb_coalescing_controller.WARP_SIZE=$(WARP_SIZE) -o build/coalescing_controller_tb.vvp src/memory_coalescer.v src/coalescing_controller.sv test/rtl/tb_coalescing_controller.sv
+	vvp build/coalescing_controller_tb.vvp
+
+test_coalescing_controller_all:
+	$(MAKE) test_coalescing_controller WARP_SIZE=2
+	$(MAKE) test_coalescing_controller WARP_SIZE=4
+	$(MAKE) test_coalescing_controller WARP_SIZE=8
 
 compile: build
 	make compile_alu
